@@ -18,6 +18,7 @@ jzon = "0.12"
 maintainer = "Ilya Bylich"
 depends = "$auto, pipewire, pipewire-bin"
 extended-description = ""
+maintainer-scripts = "debian/"
 assets = [
     [
         "target/release/pipewire-mon",
