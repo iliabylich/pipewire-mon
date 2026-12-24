@@ -13,3 +13,30 @@ rustix = { version = "1.1", features = ["fs", "event", "net"] }
 pollsendd = { version = "0.4" }
 pipewire = "0.10"
 jzon = "0.12"
+
+[package.metadata.deb]
+maintainer = "Ilya Bylich"
+depends = "$auto, pipewire, pipewire-bin"
+extended-description = ""
+assets = [
+    [
+        "target/release/pipewire-mon",
+        "usr/bin/pipewire-mon",
+        "755",
+    ],
+    [
+        "systemd/pipewire-mon.service",
+        "usr/lib/systemd/user/pipewire-mon.service",
+        "644",
+    ],
+    [
+        "systemd/pipewire-mon.socket",
+        "usr/lib/systemd/user/pipewire-mon.socket",
+        "644",
+    ],
+    [
+        "data/silence.wav",
+        "usr/share/pipewire-mon/silence.wav",
+        "644",
+    ],
+]
