@@ -9,7 +9,7 @@ use pipewire::{
     node::{Node, NodeInfoRef, NodeListener},
     properties::PropertiesBox,
     registry::{GlobalObject, Listener as RegistryListener, RegistryRc},
-    spa::param::ParamType,
+    spa::{param::ParamType, pod::Pod},
 };
 use rustix::io::Errno;
 use sink_props::Route;
@@ -23,26 +23,19 @@ mod sink_props;
 pub(crate) use sink_props::SinkProps;
 mod store;
 
-macro_rules! try_or_log {
-    ($e:expr, $msg:expr) => {
-        match $e {
-            Ok(()) => {}
-            Err(err) => {
-                log::error!("{}: {err:?}", $msg)
-            }
-        }
-    };
+enum Message {
+    Update(Update),
+    Disconnected,
 }
 
-enum Message {
+enum Update {
     ObjectAdded(GlobalObject<PropertiesBox>),
     ObjectRemoved(u32),
     DefaultSinkChanged(String),
     SinkRouteChanged(u32, RouteKey),
-    SinkPropsChanged(u32, Result<SinkProps>),
+    SinkPropsChanged(u32, SinkProps),
     DeviceParamsChanged(u32),
-    RouteChanged(u32, Result<Route>),
-    Disconnected,
+    RoutePropsChanged(RouteKey, SinkProps),
 }
 
 pub(crate) struct Pipewire {
@@ -84,30 +77,32 @@ impl Pipewire {
 
         while let Ok(message) = self.rx.try_recv() {
             match message {
-                Message::ObjectAdded(object) => try_or_log!(
-                    self.on_object_added(&object),
-                    "failed to track new global object"
-                ),
-                Message::ObjectRemoved(id) => self.store.remove(id),
-                Message::DefaultSinkChanged(value) => try_or_log!(
-                    self.on_default_sink_changed(&value),
-                    "failed to process default sink change"
-                ),
-                Message::SinkRouteChanged(id, route) => self.store.update_sink_route(id, route),
-                Message::SinkPropsChanged(id, props) => try_or_log!(
-                    props.map(|props| self.store.update_sink_props(id, props)),
-                    "failed to track sink property change"
-                ),
-                Message::DeviceParamsChanged(id) => self.store.request_routes(id),
-                Message::RouteChanged(device_id, route) => try_or_log!(
-                    route.map(|route| self.on_route_changed(device_id, &route)),
-                    "failed to track route change"
-                ),
+                Message::Update(update) => {
+                    if let Err(err) = self.process(update) {
+                        log::error!("failed to process update: {err:?}");
+                    }
+                }
                 Message::Disconnected => bail!("lost connection to pipewire"),
             }
         }
 
         Ok(self.store.default_sink_props().unwrap_or_default())
+    }
+
+    fn process(&mut self, update: Update) -> Result<()> {
+        match update {
+            Update::ObjectAdded(object) => self.on_object_added(&object)?,
+            Update::ObjectRemoved(id) => self.store.remove(id),
+            Update::DefaultSinkChanged(name) => {
+                log::info!("default sink changed: {name}");
+                self.store.update_default_sink(name);
+            }
+            Update::SinkRouteChanged(id, route) => self.store.update_sink_route(id, route),
+            Update::SinkPropsChanged(id, props) => self.store.update_sink_props(id, props),
+            Update::DeviceParamsChanged(id) => self.store.request_routes(id),
+            Update::RoutePropsChanged(key, props) => self.store.update_route_props(key, props),
+        }
+        Ok(())
     }
 
     fn on_object_added(&mut self, object: &GlobalObject<PropertiesBox>) -> Result<()> {
@@ -143,32 +138,20 @@ impl Pipewire {
 
         Ok(())
     }
-
-    fn on_default_sink_changed(&mut self, value: &str) -> Result<()> {
-        let name = jzon::parse(value)?
-            .get("name")
-            .context("no name")?
-            .as_str()
-            .context("name is not a string")?
-            .to_string();
-
-        log::info!("default sink changed: {name}");
-        self.store.update_default_sink(name);
-        Ok(())
-    }
-
-    fn on_route_changed(&mut self, device_id: u32, route: &Route) {
-        let key = RouteKey {
-            device_id,
-            route_device: route.device,
-        };
-        self.store.update_route_props(key, route.props);
-    }
 }
 
 impl AsFd for Pipewire {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.mainloop.loop_().fd()
+    }
+}
+
+fn send(tx: &Sender<Message>, update: Result<Update>) {
+    match update {
+        Ok(update) => {
+            let _ = tx.send(Message::Update(update));
+        }
+        Err(err) => log::error!("got malformed data from pipewire: {err:?}"),
     }
 }
 
@@ -190,10 +173,10 @@ fn add_global_listener(registry: &RegistryRc, tx: &Sender<Message>) -> RegistryL
     registry
         .add_listener_local()
         .global(move |object| {
-            let _ = added_tx.send(Message::ObjectAdded(object.to_owned()));
+            send(&added_tx, Ok(Update::ObjectAdded(object.to_owned())));
         })
         .global_remove(move |id| {
-            let _ = removed_tx.send(Message::ObjectRemoved(id));
+            send(&removed_tx, Ok(Update::ObjectRemoved(id)));
         })
         .register()
 }
@@ -206,11 +189,21 @@ fn add_metadata_listener(metadata: &Metadata, tx: &Sender<Message>) -> MetadataL
             if key == Some("default.audio.sink")
                 && let Some(value) = value
             {
-                let _ = tx.send(Message::DefaultSinkChanged(value.to_string()));
+                send(&tx, sink_name(value).map(Update::DefaultSinkChanged));
             }
             0
         })
         .register()
+}
+
+fn sink_name(value: &str) -> Result<String> {
+    let name = jzon::parse(value)?
+        .get("name")
+        .context("no name")?
+        .as_str()
+        .context("name is not a string")?
+        .to_string();
+    Ok(name)
 }
 
 fn add_sink_listener(id: u32, node: &Node, tx: &Sender<Message>) -> NodeListener {
@@ -219,12 +212,16 @@ fn add_sink_listener(id: u32, node: &Node, tx: &Sender<Message>) -> NodeListener
     node.add_listener_local()
         .info(move |info| {
             if let Some(route) = sink_route(info) {
-                let _ = info_tx.send(Message::SinkRouteChanged(id, route));
+                send(&info_tx, Ok(Update::SinkRouteChanged(id, route)));
             }
         })
         .param(move |_, _, _, _, param| {
             if let Some(param) = param {
-                let _ = param_tx.send(Message::SinkPropsChanged(id, param.try_into()));
+                let props = SinkProps::try_from(param);
+                send(
+                    &param_tx,
+                    props.map(|props| Update::SinkPropsChanged(id, props)),
+                );
             }
         })
         .register()
@@ -245,13 +242,22 @@ fn add_device_listener(id: u32, device: &Device, tx: &Sender<Message>) -> Device
         .add_listener_local()
         .info(move |info| {
             if info.change_mask().contains(DeviceChangeMask::PARAMS) {
-                let _ = info_tx.send(Message::DeviceParamsChanged(id));
+                send(&info_tx, Ok(Update::DeviceParamsChanged(id)));
             }
         })
         .param(move |_, _, _, _, param| {
             if let Some(param) = param {
-                let _ = param_tx.send(Message::RouteChanged(id, param.try_into()));
+                send(&param_tx, route_props(id, param));
             }
         })
         .register()
+}
+
+fn route_props(device_id: u32, param: &Pod) -> Result<Update> {
+    let route = Route::try_from(param)?;
+    let key = RouteKey {
+        device_id,
+        route_device: route.device,
+    };
+    Ok(Update::RoutePropsChanged(key, route.props))
 }
