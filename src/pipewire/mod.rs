@@ -1,27 +1,25 @@
 use anyhow::{Context as _, Result, bail};
-use pending_events::PendingEvents;
 use pipewire::{
     context::ContextRc,
     core::{CoreRc, Listener as CoreListener, PW_ID_CORE},
-    device::{Device, DeviceChangeMask},
+    device::{Device, DeviceChangeMask, DeviceListener},
     loop_::Timeout,
     main_loop::MainLoopRc,
-    metadata::Metadata,
-    node::{Node, NodeInfoRef},
+    metadata::{Metadata, MetadataListener},
+    node::{Node, NodeInfoRef, NodeListener},
+    properties::PropertiesBox,
     registry::{GlobalObject, Listener as RegistryListener, RegistryRc},
-    spa::{param::ParamType, pod::Pod, utils::dict::DictRef},
+    spa::param::ParamType,
 };
 use pipewire_mon::Event;
 use rustix::io::Errno;
 use sink_props::{Route, SinkProps};
 use std::{
-    cell::Cell,
     os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd},
-    rc::Rc,
+    sync::mpsc::{Receiver, Sender, channel},
 };
 use store::{RouteKey, Store};
 
-mod pending_events;
 mod sink_props;
 mod store;
 
@@ -36,17 +34,28 @@ macro_rules! try_or_log {
     };
 }
 
+enum Message {
+    ObjectAdded(GlobalObject<PropertiesBox>),
+    ObjectRemoved(u32),
+    DefaultSinkChanged(String),
+    SinkRouteChanged(u32, RouteKey),
+    SinkPropsChanged(u32, Result<SinkProps>),
+    DeviceParamsChanged(u32),
+    RouteChanged(u32, Result<Route>),
+    Disconnected,
+}
+
 pub(crate) struct Pipewire {
     fd: BorrowedFd<'static>,
     mainloop: MainLoopRc,
     _context: ContextRc,
     _core_listener: CoreListener,
     _core: CoreRc,
-    _registry: RegistryRc,
+    registry: RegistryRc,
     _global_listener: RegistryListener,
     store: Store,
-    events: PendingEvents,
-    disconnected: Rc<Cell<bool>>,
+    tx: Sender<Message>,
+    rx: Receiver<Message>,
 }
 
 impl Pipewire {
@@ -61,29 +70,115 @@ impl Pipewire {
         let registry = core.get_registry_rc()?;
 
         let store = Store::new();
-        let events = PendingEvents::new();
-        let disconnected = Rc::new(Cell::new(false));
+        let (tx, rx) = channel();
 
         Ok(Self {
             fd,
             mainloop,
             _context: context,
-            _core_listener: add_core_listener(&core, &disconnected),
+            _core_listener: add_core_listener(&core, &tx),
             _core: core,
-            _registry: registry.clone(),
-            _global_listener: add_global_listener(&registry, &store, &events),
+            _global_listener: add_global_listener(&registry, &tx),
+            registry,
             store,
-            events,
-            disconnected,
+            tx,
+            rx,
         })
     }
 
     pub(crate) fn drain(&self) -> Result<Vec<Event>> {
         while self.mainloop.loop_().iterate(Timeout::None) > 0 {}
-        if self.disconnected.get() {
-            bail!("lost connection to pipewire");
+
+        for message in self.rx.try_iter() {
+            match message {
+                Message::ObjectAdded(object) => try_or_log!(
+                    self.on_object_added(&object),
+                    "failed to track new global object"
+                ),
+                Message::ObjectRemoved(id) => self.store.remove(id),
+                Message::DefaultSinkChanged(value) => try_or_log!(
+                    self.on_default_sink_changed(&value),
+                    "failed to process default sink change"
+                ),
+                Message::SinkRouteChanged(id, route) => self.store.update_sink_route(id, route),
+                Message::SinkPropsChanged(id, props) => try_or_log!(
+                    props.map(|props| self.store.update_sink_props(id, props)),
+                    "failed to track sink property change"
+                ),
+                Message::DeviceParamsChanged(id) => self.store.request_routes(id),
+                Message::RouteChanged(device_id, route) => try_or_log!(
+                    route.map(|route| self.on_route_changed(device_id, &route)),
+                    "failed to track route change"
+                ),
+                Message::Disconnected => bail!("lost connection to pipewire"),
+            }
         }
-        Ok(self.events.take())
+
+        Ok(self.default_sink_events())
+    }
+
+    fn on_object_added(&self, object: &GlobalObject<PropertiesBox>) -> Result<()> {
+        let Some(props) = &object.props else {
+            return Ok(());
+        };
+        let id = object.id;
+
+        if props.get("metadata.name") == Some("default") {
+            let metadata: Metadata = self.registry.bind(object).context("not a Metadata")?;
+            let listener = add_metadata_listener(&metadata, &self.tx);
+            self.store.add_metadata(id, metadata);
+            self.store.add_listener(id, Box::new(listener));
+        }
+
+        if props.get("media.class") == Some("Audio/Sink") {
+            let node: Node = self.registry.bind(object).context("not a Node")?;
+            let name = props.get("node.name").context("no node.name")?;
+            log::info!("audio sink added {id} {name}");
+
+            node.subscribe_params(&[ParamType::Props]);
+            let listener = add_sink_listener(id, &node, &self.tx);
+            self.store.add_sink(id, node, name);
+            self.store.add_listener(id, Box::new(listener));
+        }
+
+        if props.get("media.class") == Some("Audio/Device") {
+            let device: Device = self.registry.bind(object).context("not a Device")?;
+            log::info!("audio device added {id}");
+
+            let listener = add_device_listener(id, &device, &self.tx);
+            self.store.add_device(id, device);
+            self.store.add_listener(id, Box::new(listener));
+        }
+
+        Ok(())
+    }
+
+    fn on_default_sink_changed(&self, value: &str) -> Result<()> {
+        let name = jzon::parse(value)?
+            .get("name")
+            .context("no name")?
+            .as_str()
+            .context("name is not a string")?
+            .to_string();
+
+        log::info!("default sink changed: {name}");
+        self.store.update_default_sink(name);
+        Ok(())
+    }
+
+    fn on_route_changed(&self, device_id: u32, route: &Route) {
+        let key = RouteKey {
+            device_id,
+            route_device: route.device,
+        };
+        self.store.update_route_props(key, route.props);
+    }
+
+    fn default_sink_events(&self) -> Vec<Event> {
+        let props = self.store.default_sink_props().unwrap_or_default();
+        let volume = props.volume.map(Event::Volume);
+        let muted = props.muted.map(Event::Mute);
+        volume.into_iter().chain(muted).collect()
     }
 }
 
@@ -105,239 +200,86 @@ impl AsRawFd for Pipewire {
     }
 }
 
-fn add_core_listener(core: &CoreRc, disconnected: &Rc<Cell<bool>>) -> CoreListener {
+fn add_core_listener(core: &CoreRc, tx: &Sender<Message>) -> CoreListener {
+    let tx = tx.clone();
     core.add_listener_local()
-        .error({
-            let disconnected = disconnected.clone();
-            move |id, _seq, res, message| {
-                log::error!("pipewire error on object {id}: {message} ({res})");
-                if id == PW_ID_CORE && res == -Errno::PIPE.raw_os_error() {
-                    disconnected.set(true);
-                }
+        .error(move |id, _seq, res, message| {
+            log::error!("pipewire error on object {id}: {message} ({res})");
+            if id == PW_ID_CORE && res == -Errno::PIPE.raw_os_error() {
+                let _ = tx.send(Message::Disconnected);
             }
         })
         .register()
 }
 
-fn add_global_listener(
-    registry: &RegistryRc,
-    store: &Store,
-    events: &PendingEvents,
-) -> pipewire::registry::Listener {
+fn add_global_listener(registry: &RegistryRc, tx: &Sender<Message>) -> RegistryListener {
+    let added_tx = tx.clone();
+    let removed_tx = tx.clone();
     registry
         .add_listener_local()
-        .global({
-            let registry = registry.clone();
-            let store = store.clone();
-            let events = events.clone();
-            move |object| {
-                try_or_log!(
-                    on_global_object_added(object, &registry, &store, &events),
-                    "failed to track new global object"
-                );
-            }
+        .global(move |object| {
+            let _ = added_tx.send(Message::ObjectAdded(object.to_owned()));
         })
-        .global_remove({
-            let store = store.clone();
-            move |id| on_global_object_removed(id, &store)
+        .global_remove(move |id| {
+            let _ = removed_tx.send(Message::ObjectRemoved(id));
         })
         .register()
 }
 
-fn on_global_object_added(
-    object: &GlobalObject<&DictRef>,
-    registry: &RegistryRc,
-    store: &Store,
-    events: &PendingEvents,
-) -> Result<()> {
-    let Some(props) = object.props else {
-        return Ok(());
-    };
-
-    if props.get("metadata.name") == Some("default") {
-        let metadata: Metadata = registry.bind(object).context("not a Metadata")?;
-        on_metadata_object_added(object.id, metadata, store, events);
-    }
-
-    if props.get("media.class") == Some("Audio/Sink") {
-        let node: Node = registry.bind(object).context("not a Node")?;
-        let name = props.get("node.name").context("no node.name")?;
-        on_audio_sink_added(object.id, node, name, store, events);
-    }
-
-    if props.get("media.class") == Some("Audio/Device") {
-        let device: Device = registry.bind(object).context("not a Device")?;
-        on_audio_device_added(object.id, device, store, events);
-    }
-
-    Ok(())
-}
-
-fn on_metadata_object_added(id: u32, metadata: Metadata, store: &Store, events: &PendingEvents) {
-    let listener = metadata
+fn add_metadata_listener(metadata: &Metadata, tx: &Sender<Message>) -> MetadataListener {
+    let tx = tx.clone();
+    metadata
         .add_listener_local()
-        .property({
-            let store = store.clone();
-            let events = events.clone();
-            move |_subject, key, _type, value| {
-                if let Some((key, value)) = key.zip(value) {
-                    try_or_log!(
-                        on_metadata_prop_changed(key, value, &store, &events),
-                        "failed to process metadata prop change"
-                    );
-                }
-                0
+        .property(move |_subject, key, _type, value| {
+            if key == Some("default.audio.sink")
+                && let Some(value) = value
+            {
+                let _ = tx.send(Message::DefaultSinkChanged(value.to_string()));
+            }
+            0
+        })
+        .register()
+}
+
+fn add_sink_listener(id: u32, node: &Node, tx: &Sender<Message>) -> NodeListener {
+    let info_tx = tx.clone();
+    let param_tx = tx.clone();
+    node.add_listener_local()
+        .info(move |info| {
+            if let Some(route) = sink_route(info) {
+                let _ = info_tx.send(Message::SinkRouteChanged(id, route));
             }
         })
-        .register();
-
-    store.add_metadata(id, metadata);
-    store.add_listener(id, Box::new(listener));
+        .param(move |_, _, _, _, param| {
+            if let Some(param) = param {
+                let _ = param_tx.send(Message::SinkPropsChanged(id, param.try_into()));
+            }
+        })
+        .register()
 }
 
-fn on_metadata_prop_changed(
-    key: &str,
-    value: &str,
-    store: &Store,
-    events: &PendingEvents,
-) -> Result<()> {
-    if key == "default.audio.sink" {
-        let name = jzon::parse(value)?
-            .get("name")
-            .context("no name")?
-            .as_str()
-            .context("name is not a string")?
-            .to_string();
-
-        log::info!("default sink changed: {name}");
-        store.update_default_sink(name);
-
-        push_default_sink_props(store, events);
-    }
-
-    Ok(())
+fn sink_route(info: &NodeInfoRef) -> Option<RouteKey> {
+    let props = info.props()?;
+    Some(RouteKey {
+        device_id: props.get("device.id")?.parse().ok()?,
+        route_device: props.get("card.profile.device")?.parse().ok()?,
+    })
 }
 
-fn on_audio_sink_added(id: u32, node: Node, name: &str, store: &Store, events: &PendingEvents) {
-    log::info!("audio sink added {id} {name}");
-
-    node.subscribe_params(&[ParamType::Props]);
-    let listener = node
+fn add_device_listener(id: u32, device: &Device, tx: &Sender<Message>) -> DeviceListener {
+    let info_tx = tx.clone();
+    let param_tx = tx.clone();
+    device
         .add_listener_local()
-        .info({
-            let store = store.clone();
-            let events = events.clone();
-            move |info| on_audio_sink_info(id, info, &store, &events)
-        })
-        .param({
-            let store = store.clone();
-            let events = events.clone();
-            move |_, _, _, _, param| {
-                if let Some(param) = param {
-                    try_or_log!(
-                        on_audio_sink_prop_changed(id, param, &store, &events),
-                        "failed to track sink property change"
-                    );
-                }
+        .info(move |info| {
+            if info.change_mask().contains(DeviceChangeMask::PARAMS) {
+                let _ = info_tx.send(Message::DeviceParamsChanged(id));
             }
         })
-        .register();
-
-    store.add_sink(id, node, name);
-    store.add_listener(id, Box::new(listener));
-}
-
-fn on_audio_sink_info(id: u32, info: &NodeInfoRef, store: &Store, events: &PendingEvents) {
-    let Some(props) = info.props() else {
-        return;
-    };
-    let device_id = props.get("device.id").and_then(|id| id.parse().ok());
-    let route_device = props
-        .get("card.profile.device")
-        .and_then(|device| device.parse().ok());
-
-    if let Some((device_id, route_device)) = device_id.zip(route_device) {
-        store.update_sink_route(
-            id,
-            RouteKey {
-                device_id,
-                route_device,
-            },
-        );
-        push_default_sink_props(store, events);
-    }
-}
-
-fn on_audio_sink_prop_changed(
-    id: u32,
-    param: &Pod,
-    store: &Store,
-    events: &PendingEvents,
-) -> Result<()> {
-    store.update_sink_props(id, SinkProps::try_from(param)?);
-    push_default_sink_props(store, events);
-    Ok(())
-}
-
-fn on_audio_device_added(id: u32, device: Device, store: &Store, events: &PendingEvents) {
-    log::info!("audio device added {id}");
-
-    let listener = device
-        .add_listener_local()
-        .info({
-            let store = store.clone();
-            move |info| {
-                if info.change_mask().contains(DeviceChangeMask::PARAMS) {
-                    store.request_routes(id);
-                }
+        .param(move |_, _, _, _, param| {
+            if let Some(param) = param {
+                let _ = param_tx.send(Message::RouteChanged(id, param.try_into()));
             }
         })
-        .param({
-            let store = store.clone();
-            let events = events.clone();
-            move |_, _, _, _, param| {
-                if let Some(param) = param {
-                    try_or_log!(
-                        on_route_changed(id, param, &store, &events),
-                        "failed to track route change"
-                    );
-                }
-            }
-        })
-        .register();
-
-    store.add_device(id, device);
-    store.add_listener(id, Box::new(listener));
-}
-
-fn on_route_changed(
-    device_id: u32,
-    param: &Pod,
-    store: &Store,
-    events: &PendingEvents,
-) -> Result<()> {
-    let route = Route::try_from(param)?;
-    let key = RouteKey {
-        device_id,
-        route_device: route.device,
-    };
-    store.update_route_props(key, route.props);
-    push_default_sink_props(store, events);
-    Ok(())
-}
-
-fn push_default_sink_props(store: &Store, events: &PendingEvents) {
-    let Some(props) = store.default_sink_props() else {
-        return;
-    };
-    if let Some(volume) = props.volume {
-        events.push(Event::Volume(volume));
-    }
-    if let Some(muted) = props.muted {
-        events.push(Event::Mute(muted));
-    }
-}
-
-fn on_global_object_removed(id: u32, store: &Store) {
-    store.remove(id);
+        .register()
 }
