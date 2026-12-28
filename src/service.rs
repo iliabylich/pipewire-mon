@@ -2,7 +2,10 @@ use crate::pipewire::{Pipewire, SinkProps};
 use anyhow::Result;
 use pollsendd::Service;
 use rustix::event::{PollFd, PollFlags};
-use std::{os::fd::AsRawFd, time::Duration};
+use std::{
+    os::fd::{AsFd, AsRawFd},
+    time::Duration,
+};
 
 const RECONNECT_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -33,14 +36,14 @@ impl PwMonService {
 }
 
 impl Service<1> for PwMonService {
-    type Error = PwMonServiceError;
+    type Error = !;
 
     fn pollfds(&mut self) -> Result<impl Iterator<Item = rustix::event::PollFd<'_>>, Self::Error> {
         Ok([PollFd::new(&self.pw, PollFlags::IN)].into_iter())
     }
 
     fn owns_fd(&self, fd: i32) -> bool {
-        self.pw.as_raw_fd() == fd
+        self.pw.as_fd().as_raw_fd() == fd
     }
 
     fn on_readable(
@@ -73,7 +76,9 @@ impl Service<1> for PwMonService {
         _fd: i32,
         revents: rustix::event::PollFlags,
     ) -> Result<(), Self::Error> {
-        Err(anyhow::anyhow!("Pipewire poll error: got revents {revents:?}").into())
+        log::error!("Pipewire poll error: got revents {revents:?}, reconnecting...");
+        self.reconnect();
+        Ok(())
     }
 
     fn on_client_connected(&mut self, mut write: impl FnMut(Vec<u8>)) -> Result<(), Self::Error> {
@@ -85,23 +90,5 @@ impl Service<1> for PwMonService {
 
     fn on_client_request(&mut self, _request: [u8; 1]) -> Result<(), Self::Error> {
         Ok(())
-    }
-}
-
-pub struct PwMonServiceError(anyhow::Error);
-impl std::fmt::Display for PwMonServiceError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-impl std::fmt::Debug for PwMonServiceError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:?}", self.0)
-    }
-}
-impl core::error::Error for PwMonServiceError {}
-impl From<anyhow::Error> for PwMonServiceError {
-    fn from(err: anyhow::Error) -> Self {
-        Self(err)
     }
 }

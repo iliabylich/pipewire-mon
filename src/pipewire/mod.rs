@@ -14,7 +14,7 @@ use pipewire::{
 use rustix::io::Errno;
 use sink_props::Route;
 use std::{
-    os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd},
+    os::fd::{AsFd, BorrowedFd},
     sync::mpsc::{Receiver, Sender, channel},
 };
 use store::{RouteKey, Store};
@@ -46,7 +46,6 @@ enum Message {
 }
 
 pub(crate) struct Pipewire {
-    fd: BorrowedFd<'static>,
     _global_listener: RegistryListener,
     _core_listener: CoreListener,
     store: Store,
@@ -61,10 +60,6 @@ pub(crate) struct Pipewire {
 impl Pipewire {
     pub(crate) fn connect() -> Result<Self> {
         let mainloop = MainLoopRc::new(None)?;
-        // SAFETY:
-        // mainloop is saved on `self` and the API only allows to borrow this `fd`, so it doesn't "leak"
-        let fd = unsafe { BorrowedFd::borrow_raw(mainloop.loop_().fd().as_raw_fd()) };
-
         let context = ContextRc::new(&mainloop, None)?;
         let core = context.connect_rc(None)?;
         let registry = core.get_registry_rc()?;
@@ -72,7 +67,6 @@ impl Pipewire {
         let (tx, rx) = channel();
 
         Ok(Self {
-            fd,
             _global_listener: add_global_listener(&registry, &tx),
             _core_listener: add_core_listener(&core, &tx),
             store: Store::default(),
@@ -176,13 +170,7 @@ impl Pipewire {
 
 impl AsFd for Pipewire {
     fn as_fd(&self) -> BorrowedFd<'_> {
-        self.fd
-    }
-}
-
-impl AsRawFd for Pipewire {
-    fn as_raw_fd(&self) -> RawFd {
-        self.fd.as_raw_fd()
+        self.mainloop.loop_().fd()
     }
 }
 
