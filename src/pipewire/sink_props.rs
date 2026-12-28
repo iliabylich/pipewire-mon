@@ -56,15 +56,16 @@ impl<'de> Visitor<'de> for SinkPropsVisitor {
                 let Value::ValueArray(ValueArray::Float(floats)) = value else {
                     return Err(DeserializeError::UnsupportedType);
                 };
-                let Ok(floats): Result<[f32; 2], _> = floats.try_into() else {
-                    return Err(DeserializeError::InvalidType);
-                };
+                if floats.is_empty() {
+                    continue;
+                }
 
-                let value = f32::midpoint(floats[0], floats[1]);
+                #[expect(clippy::cast_precision_loss)]
+                let value = floats.iter().sum::<f32>() / floats.len() as f32;
                 // convert to linear
                 let value = value.cbrt();
-                // round
-                let value = value * 100.0;
+                // convert to percents
+                let value = (value * 100.0).round();
 
                 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 if value.is_finite() && (0.0..=100.0).contains(&value) {
