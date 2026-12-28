@@ -119,8 +119,7 @@ impl Pipewire {
         if props.get("metadata.name") == Some("default") {
             let metadata: Metadata = self.registry.bind(object).context("not a Metadata")?;
             let listener = add_metadata_listener(&metadata, &self.tx);
-            self.store.add_metadata(id, metadata);
-            self.store.add_listener(id, Box::new(listener));
+            self.store.add_object(id, listener, metadata);
         }
 
         if props.get("media.class") == Some("Audio/Sink") {
@@ -130,8 +129,8 @@ impl Pipewire {
 
             node.subscribe_params(&[ParamType::Props]);
             let listener = add_sink_listener(id, &node, &self.tx);
-            self.store.add_sink(id, node, name);
-            self.store.add_listener(id, Box::new(listener));
+            self.store.add_sink(id, name);
+            self.store.add_object(id, listener, node);
         }
 
         if props.get("media.class") == Some("Audio/Device") {
@@ -139,8 +138,7 @@ impl Pipewire {
             log::info!("audio device added {id}");
 
             let listener = add_device_listener(id, &device, &self.tx);
-            self.store.add_device(id, device);
-            self.store.add_listener(id, Box::new(listener));
+            self.store.add_device(id, listener, device);
         }
 
         Ok(())
