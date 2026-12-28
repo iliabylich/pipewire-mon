@@ -3,6 +3,7 @@ use pipewire::spa::{
     pod::{Pod, Property, Value, ValueArray, deserialize::PodDeserializer},
     sys::{SPA_PARAM_ROUTE_device, SPA_PARAM_ROUTE_props, SPA_PROP_channelVolumes, SPA_PROP_mute},
 };
+use pipewire_mon::Event;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SinkProps {
@@ -14,6 +15,19 @@ impl SinkProps {
     pub(crate) fn merge(&mut self, newer: Self) {
         self.volume = newer.volume.or(self.volume);
         self.muted = newer.muted.or(self.muted);
+    }
+
+    pub(crate) fn changed_since(self, old: Self) -> Self {
+        Self {
+            volume: self.volume.filter(|_| self.volume != old.volume),
+            muted: self.muted.filter(|_| self.muted != old.muted),
+        }
+    }
+
+    pub(crate) fn events(self) -> impl Iterator<Item = Event> {
+        let volume = self.volume.map(Event::Volume);
+        let muted = self.muted.map(Event::Mute);
+        volume.into_iter().chain(muted)
     }
 
     fn from_properties(properties: Vec<Property>) -> Result<Self> {

@@ -11,9 +11,8 @@ use pipewire::{
     registry::{GlobalObject, Listener as RegistryListener, RegistryRc},
     spa::param::ParamType,
 };
-use pipewire_mon::Event;
 use rustix::io::Errno;
-use sink_props::{Route, SinkProps};
+use sink_props::Route;
 use std::{
     os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd},
     sync::mpsc::{Receiver, Sender, channel},
@@ -21,6 +20,7 @@ use std::{
 use store::{RouteKey, Store};
 
 mod sink_props;
+pub(crate) use sink_props::SinkProps;
 mod store;
 
 macro_rules! try_or_log {
@@ -85,7 +85,7 @@ impl Pipewire {
         })
     }
 
-    pub(crate) fn drain(&mut self) -> Result<Vec<Event>> {
+    pub(crate) fn drain(&mut self) -> Result<SinkProps> {
         while self.mainloop.loop_().iterate(Timeout::None) > 0 {}
 
         while let Ok(message) = self.rx.try_recv() {
@@ -113,7 +113,7 @@ impl Pipewire {
             }
         }
 
-        Ok(self.default_sink_events())
+        Ok(self.store.default_sink_props().unwrap_or_default())
     }
 
     fn on_object_added(&mut self, object: &GlobalObject<PropertiesBox>) -> Result<()> {
@@ -171,13 +171,6 @@ impl Pipewire {
             route_device: route.device,
         };
         self.store.update_route_props(key, route.props);
-    }
-
-    fn default_sink_events(&self) -> Vec<Event> {
-        let props = self.store.default_sink_props().unwrap_or_default();
-        let volume = props.volume.map(Event::Volume);
-        let muted = props.muted.map(Event::Mute);
-        volume.into_iter().chain(muted).collect()
     }
 }
 
