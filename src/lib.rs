@@ -4,6 +4,25 @@
 pub enum Event {
     Volume(u8),
     Mute(bool),
+    Output(OutputKind),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum OutputKind {
+    Speakers = 0,
+    Headphones = 1,
+    Other = 2,
+}
+
+impl From<u8> for OutputKind {
+    fn from(value: u8) -> Self {
+        match value {
+            0 => Self::Speakers,
+            1 => Self::Headphones,
+            _ => Self::Other,
+        }
+    }
 }
 
 impl Event {
@@ -13,6 +32,7 @@ impl Event {
         match self {
             Self::Volume(volume) => [1, volume],
             Self::Mute(muted) => [2, muted as u8],
+            Self::Output(kind) => [3, kind as u8],
         }
     }
 
@@ -26,6 +46,7 @@ impl Event {
                 let muted = bool::try_from(buf[1]).unwrap();
                 Self::Mute(muted)
             }
+            3 => Self::Output(OutputKind::from(buf[1])),
 
             _ => unreachable!(),
         }
@@ -34,7 +55,7 @@ impl Event {
 
 #[cfg(test)]
 mod tests {
-    use super::Event;
+    use super::{Event, OutputKind};
 
     #[test]
     fn test_volume() {
@@ -49,5 +70,17 @@ mod tests {
 
         let e = Event::Mute(false);
         assert_eq!(Event::deserialize(e.serialize()), e);
+    }
+
+    #[test]
+    fn test_output() {
+        for kind in [
+            OutputKind::Speakers,
+            OutputKind::Headphones,
+            OutputKind::Other,
+        ] {
+            let e = Event::Output(kind);
+            assert_eq!(Event::deserialize(e.serialize()), e);
+        }
     }
 }

@@ -1,33 +1,40 @@
 use anyhow::{Result, anyhow, bail};
 use pipewire::spa::{
     pod::{Pod, Property, Value, ValueArray, deserialize::PodDeserializer},
-    sys::{SPA_PARAM_ROUTE_device, SPA_PARAM_ROUTE_props, SPA_PROP_channelVolumes, SPA_PROP_mute},
+    sys::{
+        SPA_PARAM_ROUTE_device, SPA_PARAM_ROUTE_info, SPA_PARAM_ROUTE_props,
+        SPA_PROP_channelVolumes, SPA_PROP_mute,
+    },
 };
-use pipewire_mon::Event;
+use pipewire_mon::{Event, OutputKind};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SinkProps {
     pub(crate) volume: Option<u8>,
     pub(crate) muted: Option<bool>,
+    pub(crate) output: Option<OutputKind>,
 }
 
 impl SinkProps {
     pub(crate) fn merge(&mut self, newer: Self) {
         self.volume = newer.volume.or(self.volume);
         self.muted = newer.muted.or(self.muted);
+        self.output = newer.output.or(self.output);
     }
 
     pub(crate) fn changed_since(self, old: Self) -> Self {
         Self {
             volume: self.volume.filter(|_| self.volume != old.volume),
             muted: self.muted.filter(|_| self.muted != old.muted),
+            output: self.output.filter(|_| self.output != old.output),
         }
     }
 
     pub(crate) fn events(self) -> impl Iterator<Item = Event> {
         let volume = self.volume.map(Event::Volume);
         let muted = self.muted.map(Event::Mute);
-        volume.into_iter().chain(muted)
+        let output = self.output.map(Event::Output);
+        volume.into_iter().chain(muted).chain(output)
     }
 
     fn from_properties(properties: Vec<Property>) -> Result<Self> {
@@ -70,6 +77,7 @@ impl TryFrom<&Pod> for Route {
     fn try_from(param: &Pod) -> Result<Self> {
         let mut device = None;
         let mut props = SinkProps::default();
+        let mut output = OutputKind::Other;
 
         for Property { key, value, .. } in parse_object(param)? {
             if key == SPA_PARAM_ROUTE_device {
@@ -77,6 +85,11 @@ impl TryFrom<&Pod> for Route {
                     bail!("route device is not an int");
                 };
                 device = Some(value);
+            } else if key == SPA_PARAM_ROUTE_info {
+                let Value::Struct(info) = value else {
+                    bail!("route info is not a struct");
+                };
+                output = port_type(&info).map_or(OutputKind::Other, output_kind);
             } else if key == SPA_PARAM_ROUTE_props {
                 let Value::Object(object) = value else {
                     bail!("route props is not an object");
@@ -86,7 +99,25 @@ impl TryFrom<&Pod> for Route {
         }
 
         let device = device.ok_or_else(|| anyhow!("route has no device"))?;
+        props.output = Some(output);
         Ok(Self { device, props })
+    }
+}
+
+fn port_type(info: &[Value]) -> Option<&str> {
+    info.windows(2).find_map(|pair| match pair {
+        [Value::String(key), Value::String(value)] if key == "port.type" => Some(value.as_str()),
+        _ => None,
+    })
+}
+
+pub(crate) fn output_kind(name: &str) -> OutputKind {
+    if name.contains("headphone") || name.contains("headset") {
+        OutputKind::Headphones
+    } else if name.contains("speaker") {
+        OutputKind::Speakers
+    } else {
+        OutputKind::Other
     }
 }
 

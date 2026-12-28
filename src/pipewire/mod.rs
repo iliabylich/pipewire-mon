@@ -6,13 +6,14 @@ use pipewire::{
     loop_::Timeout,
     main_loop::MainLoopRc,
     metadata::{Metadata, MetadataListener},
-    node::{Node, NodeInfoRef, NodeListener},
+    node::{Node, NodeChangeMask, NodeInfoRef, NodeListener},
     properties::PropertiesBox,
     registry::{GlobalObject, Listener as RegistryListener, RegistryRc},
     spa::{param::ParamType, pod::Pod},
 };
+use pipewire_mon::OutputKind;
 use rustix::io::Errno;
-use sink_props::Route;
+use sink_props::{Route, output_kind};
 use std::{
     os::fd::{AsFd, BorrowedFd},
     sync::mpsc::{Receiver, Sender, channel},
@@ -211,17 +212,19 @@ fn add_sink_listener(id: u32, node: &Node, tx: &Sender<Message>) -> NodeListener
     let param_tx = tx.clone();
     node.add_listener_local()
         .info(move |info| {
-            if let Some(route) = sink_route(info) {
-                send(&info_tx, Ok(Update::SinkRouteChanged(id, route)));
+            if info.change_mask().contains(NodeChangeMask::PROPS) {
+                let update = match sink_route(info) {
+                    Some(route) => Update::SinkRouteChanged(id, route),
+                    None => Update::SinkPropsChanged(id, sink_output(info)),
+                };
+                send(&info_tx, Ok(update));
             }
         })
         .param(move |_, _, _, _, param| {
             if let Some(param) = param {
                 let props = SinkProps::try_from(param);
-                send(
-                    &param_tx,
-                    props.map(|props| Update::SinkPropsChanged(id, props)),
-                );
+                let update = props.map(|props| Update::SinkPropsChanged(id, props));
+                send(&param_tx, update);
             }
         })
         .register()
@@ -233,6 +236,18 @@ fn sink_route(info: &NodeInfoRef) -> Option<RouteKey> {
         device_id: props.get("device.id")?.parse().ok()?,
         route_device: props.get("card.profile.device")?.parse().ok()?,
     })
+}
+
+fn sink_output(info: &NodeInfoRef) -> SinkProps {
+    let output = info
+        .props()
+        .and_then(|props| props.get("device.icon-name"))
+        .map(output_kind)
+        .unwrap_or(OutputKind::Other);
+    SinkProps {
+        output: Some(output),
+        ..SinkProps::default()
+    }
 }
 
 fn add_device_listener(id: u32, device: &Device, tx: &Sender<Message>) -> DeviceListener {
