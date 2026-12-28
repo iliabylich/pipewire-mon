@@ -1,84 +1,102 @@
-use anyhow::anyhow;
+use anyhow::{Result, anyhow, bail};
 use pipewire::spa::{
-    pod::{
-        Pod, Value, ValueArray,
-        deserialize::{
-            DeserializeError, DeserializeSuccess, ObjectPodDeserializer, PodDeserialize,
-            PodDeserializer, Visitor,
-        },
-    },
-    sys::{SPA_PROP_channelVolumes, SPA_PROP_mute},
+    pod::{Pod, Property, Value, ValueArray, deserialize::PodDeserializer},
+    sys::{SPA_PARAM_ROUTE_device, SPA_PARAM_ROUTE_props, SPA_PROP_channelVolumes, SPA_PROP_mute},
 };
-use std::convert::Infallible;
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SinkProps {
     pub(crate) volume: Option<u8>,
     pub(crate) muted: Option<bool>,
 }
 
-impl TryFrom<&Pod> for SinkProps {
-    type Error = anyhow::Error;
+impl SinkProps {
+    pub(crate) fn merge(&mut self, newer: Self) {
+        self.volume = newer.volume.or(self.volume);
+        self.muted = newer.muted.or(self.muted);
+    }
 
-    fn try_from(param: &Pod) -> Result<Self, Self::Error> {
-        let (_, props) = PodDeserializer::deserialize_from(param.as_bytes())
-            .map_err(|err| anyhow!("Failed to parse sink node's route param: {err:?}"))?;
+    fn from_properties(properties: Vec<Property>) -> Result<Self> {
+        let mut props = Self::default();
+
+        for Property { key, value, .. } in properties {
+            if key == SPA_PROP_channelVolumes {
+                let Value::ValueArray(ValueArray::Float(floats)) = value else {
+                    bail!("channelVolumes is not an array of floats");
+                };
+                props.volume = volume_percents(&floats).or(props.volume);
+            } else if key == SPA_PROP_mute {
+                let Value::Bool(muted) = value else {
+                    bail!("mute is not a bool");
+                };
+                props.muted = Some(muted);
+            }
+        }
 
         Ok(props)
     }
 }
 
-impl<'de> PodDeserialize<'de> for SinkProps {
-    fn deserialize(
-        deserializer: PodDeserializer<'de>,
-    ) -> Result<(Self, DeserializeSuccess<'de>), DeserializeError<&'de [u8]>>
-    where
-        Self: Sized,
-    {
-        deserializer.deserialize_object(SinkPropsVisitor)
+impl TryFrom<&Pod> for SinkProps {
+    type Error = anyhow::Error;
+
+    fn try_from(param: &Pod) -> Result<Self> {
+        Self::from_properties(parse_object(param)?)
     }
 }
 
-struct SinkPropsVisitor;
+pub(crate) struct Route {
+    pub(crate) device: i32,
+    pub(crate) props: SinkProps,
+}
 
-impl<'de> Visitor<'de> for SinkPropsVisitor {
-    type Value = SinkProps;
-    type ArrayElem = Infallible;
+impl TryFrom<&Pod> for Route {
+    type Error = anyhow::Error;
 
-    fn visit_object(
-        &self,
-        object: &mut ObjectPodDeserializer<'de>,
-    ) -> Result<Self::Value, DeserializeError<&'de [u8]>> {
-        let mut volume = None;
-        let mut muted = None;
+    fn try_from(param: &Pod) -> Result<Self> {
+        let mut device = None;
+        let mut props = SinkProps::default();
 
-        while let Some((value, key, _flags)) = object.deserialize_property::<Value>()? {
-            if key == SPA_PROP_channelVolumes {
-                let Value::ValueArray(ValueArray::Float(floats)) = value else {
-                    return Err(DeserializeError::UnsupportedType);
+        for Property { key, value, .. } in parse_object(param)? {
+            if key == SPA_PARAM_ROUTE_device {
+                let Value::Int(value) = value else {
+                    bail!("route device is not an int");
                 };
-                if floats.is_empty() {
-                    continue;
-                }
-
-                #[expect(clippy::cast_precision_loss)]
-                let value = floats.iter().sum::<f32>() / floats.len() as f32;
-                // convert to linear
-                let value = value.cbrt();
-                // convert to percents
-                let value = (value * 100.0).round();
-
-                #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                if value.is_finite() && (0.0..=100.0).contains(&value) {
-                    volume = Some(value as u8);
-                }
-            } else if key == SPA_PROP_mute {
-                let Value::Bool(value) = value else {
-                    return Err(DeserializeError::UnsupportedType);
+                device = Some(value);
+            } else if key == SPA_PARAM_ROUTE_props {
+                let Value::Object(object) = value else {
+                    bail!("route props is not an object");
                 };
-                muted = Some(value);
+                props = SinkProps::from_properties(object.properties)?;
             }
         }
 
-        Ok(SinkProps { volume, muted })
+        let device = device.ok_or_else(|| anyhow!("route has no device"))?;
+        Ok(Self { device, props })
     }
+}
+
+fn parse_object(param: &Pod) -> Result<Vec<Property>> {
+    let (_, value) = PodDeserializer::deserialize_any_from(param.as_bytes())
+        .map_err(|err| anyhow!("Failed to parse param: {err:?}"))?;
+    let Value::Object(object) = value else {
+        bail!("param is not an object");
+    };
+    Ok(object.properties)
+}
+
+fn volume_percents(floats: &[f32]) -> Option<u8> {
+    if floats.is_empty() {
+        return None;
+    }
+
+    #[expect(clippy::cast_precision_loss)]
+    let value = floats.iter().sum::<f32>() / floats.len() as f32;
+    // convert to linear
+    let value = value.cbrt();
+    // convert to percents
+    let value = (value * 100.0).round();
+
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    (value.is_finite() && (0.0..=100.0).contains(&value)).then_some(value as u8)
 }

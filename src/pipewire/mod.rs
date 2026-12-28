@@ -3,17 +3,18 @@ use pending_events::PendingEvents;
 use pipewire::{
     context::ContextRc,
     core::CoreRc,
+    device::{Device, DeviceChangeMask},
     loop_::Timeout,
     main_loop::MainLoopRc,
     metadata::Metadata,
-    node::Node,
+    node::{Node, NodeInfoRef},
     registry::{GlobalObject, Listener as RegistryListener, RegistryRc},
     spa::{param::ParamType, pod::Pod, utils::dict::DictRef},
 };
 use pipewire_mon::Event;
-use sink_props::SinkProps;
+use sink_props::{Route, SinkProps};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
-use store::Store;
+use store::{RouteKey, Store};
 
 mod pending_events;
 mod sink_props;
@@ -122,7 +123,7 @@ fn on_global_object_added(
 
     if props.get("metadata.name") == Some("default") {
         let metadata: Metadata = registry.bind(object).context("not a Metadata")?;
-        on_metadata_object_added(object.id, metadata, store);
+        on_metadata_object_added(object.id, metadata, store, events);
     }
 
     if props.get("media.class") == Some("Audio/Sink") {
@@ -131,18 +132,24 @@ fn on_global_object_added(
         on_audio_sink_added(object.id, node, name, store, events);
     }
 
+    if props.get("media.class") == Some("Audio/Device") {
+        let device: Device = registry.bind(object).context("not a Device")?;
+        on_audio_device_added(object.id, device, store, events);
+    }
+
     Ok(())
 }
 
-fn on_metadata_object_added(id: u32, metadata: Metadata, store: &Store) {
+fn on_metadata_object_added(id: u32, metadata: Metadata, store: &Store, events: &PendingEvents) {
     let listener = metadata
         .add_listener_local()
         .property({
             let store = store.clone();
+            let events = events.clone();
             move |_subject, key, _type, value| {
                 if let Some((key, value)) = key.zip(value) {
                     try_or_log!(
-                        on_metadata_prop_changed(key, value, &store),
+                        on_metadata_prop_changed(key, value, &store, &events),
                         "failed to process metadata prop change"
                     );
                 }
@@ -155,7 +162,12 @@ fn on_metadata_object_added(id: u32, metadata: Metadata, store: &Store) {
     store.add_listener(id, Box::new(listener));
 }
 
-fn on_metadata_prop_changed(key: &str, value: &str, store: &Store) -> Result<()> {
+fn on_metadata_prop_changed(
+    key: &str,
+    value: &str,
+    store: &Store,
+    events: &PendingEvents,
+) -> Result<()> {
     if key == "default.audio.sink" {
         let name = jzon::parse(value)?
             .get("name")
@@ -166,6 +178,8 @@ fn on_metadata_prop_changed(key: &str, value: &str, store: &Store) -> Result<()>
 
         log::info!("default sink changed: {name}");
         store.update_default_sink(name);
+
+        push_default_sink_props(store, events);
     }
 
     Ok(())
@@ -177,6 +191,11 @@ fn on_audio_sink_added(id: u32, node: Node, name: &str, store: &Store, events: &
     node.subscribe_params(&[ParamType::Props]);
     let listener = node
         .add_listener_local()
+        .info({
+            let store = store.clone();
+            let events = events.clone();
+            move |info| on_audio_sink_info(id, info, &store, &events)
+        })
         .param({
             let store = store.clone();
             let events = events.clone();
@@ -195,26 +214,95 @@ fn on_audio_sink_added(id: u32, node: Node, name: &str, store: &Store, events: &
     store.add_listener(id, Box::new(listener));
 }
 
+fn on_audio_sink_info(id: u32, info: &NodeInfoRef, store: &Store, events: &PendingEvents) {
+    let Some(props) = info.props() else {
+        return;
+    };
+    let device_id = props.get("device.id").and_then(|id| id.parse().ok());
+    let route_device = props
+        .get("card.profile.device")
+        .and_then(|device| device.parse().ok());
+
+    if let Some((device_id, route_device)) = device_id.zip(route_device) {
+        store.update_sink_route(
+            id,
+            RouteKey {
+                device_id,
+                route_device,
+            },
+        );
+        push_default_sink_props(store, events);
+    }
+}
+
 fn on_audio_sink_prop_changed(
     id: u32,
     param: &Pod,
     store: &Store,
     events: &PendingEvents,
 ) -> Result<()> {
-    if !store.is_default_sink(id) {
-        return Ok(());
-    }
+    store.update_sink_props(id, SinkProps::try_from(param)?);
+    push_default_sink_props(store, events);
+    Ok(())
+}
 
-    let sink_props = SinkProps::try_from(param)?;
+fn on_audio_device_added(id: u32, device: Device, store: &Store, events: &PendingEvents) {
+    log::info!("audio device added {id}");
 
-    if let Some(volume) = sink_props.volume {
+    let listener = device
+        .add_listener_local()
+        .info({
+            let store = store.clone();
+            move |info| {
+                if info.change_mask().contains(DeviceChangeMask::PARAMS) {
+                    store.request_routes(id);
+                }
+            }
+        })
+        .param({
+            let store = store.clone();
+            let events = events.clone();
+            move |_, _, _, _, param| {
+                if let Some(param) = param {
+                    try_or_log!(
+                        on_route_changed(id, param, &store, &events),
+                        "failed to track route change"
+                    );
+                }
+            }
+        })
+        .register();
+
+    store.add_device(id, device);
+    store.add_listener(id, Box::new(listener));
+}
+
+fn on_route_changed(
+    device_id: u32,
+    param: &Pod,
+    store: &Store,
+    events: &PendingEvents,
+) -> Result<()> {
+    let route = Route::try_from(param)?;
+    let key = RouteKey {
+        device_id,
+        route_device: route.device,
+    };
+    store.update_route_props(key, route.props);
+    push_default_sink_props(store, events);
+    Ok(())
+}
+
+fn push_default_sink_props(store: &Store, events: &PendingEvents) {
+    let Some(props) = store.default_sink_props() else {
+        return;
+    };
+    if let Some(volume) = props.volume {
         events.push(Event::Volume(volume));
     }
-    if let Some(muted) = sink_props.muted {
+    if let Some(muted) = props.muted {
         events.push(Event::Mute(muted));
     }
-
-    Ok(())
 }
 
 fn on_global_object_removed(id: u32, store: &Store) {
