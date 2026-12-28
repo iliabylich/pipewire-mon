@@ -1,8 +1,8 @@
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use pending_events::PendingEvents;
 use pipewire::{
     context::ContextRc,
-    core::CoreRc,
+    core::{CoreRc, Listener as CoreListener, PW_ID_CORE},
     device::{Device, DeviceChangeMask},
     loop_::Timeout,
     main_loop::MainLoopRc,
@@ -12,8 +12,13 @@ use pipewire::{
     spa::{param::ParamType, pod::Pod, utils::dict::DictRef},
 };
 use pipewire_mon::Event;
+use rustix::io::Errno;
 use sink_props::{Route, SinkProps};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
+use std::{
+    cell::Cell,
+    os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd},
+    rc::Rc,
+};
 use store::{RouteKey, Store};
 
 mod pending_events;
@@ -35,11 +40,13 @@ pub(crate) struct Pipewire {
     fd: BorrowedFd<'static>,
     mainloop: MainLoopRc,
     _context: ContextRc,
+    _core_listener: CoreListener,
     _core: CoreRc,
     _registry: RegistryRc,
     _global_listener: RegistryListener,
-    _store: Store,
+    store: Store,
     events: PendingEvents,
+    disconnected: Rc<Cell<bool>>,
 }
 
 impl Pipewire {
@@ -55,22 +62,34 @@ impl Pipewire {
 
         let store = Store::new();
         let events = PendingEvents::new();
+        let disconnected = Rc::new(Cell::new(false));
 
         Ok(Self {
             fd,
             mainloop,
             _context: context,
+            _core_listener: add_core_listener(&core, &disconnected),
             _core: core,
             _registry: registry.clone(),
             _global_listener: add_global_listener(&registry, &store, &events),
-            _store: store,
+            store,
             events,
+            disconnected,
         })
     }
 
     pub(crate) fn drain(&self) -> Result<Vec<Event>> {
         while self.mainloop.loop_().iterate(Timeout::None) > 0 {}
+        if self.disconnected.get() {
+            bail!("lost connection to pipewire");
+        }
         Ok(self.events.take())
+    }
+}
+
+impl Drop for Pipewire {
+    fn drop(&mut self) {
+        self.store.clear();
     }
 }
 
@@ -84,6 +103,20 @@ impl AsRawFd for Pipewire {
     fn as_raw_fd(&self) -> RawFd {
         self.fd.as_raw_fd()
     }
+}
+
+fn add_core_listener(core: &CoreRc, disconnected: &Rc<Cell<bool>>) -> CoreListener {
+    core.add_listener_local()
+        .error({
+            let disconnected = disconnected.clone();
+            move |id, _seq, res, message| {
+                log::error!("pipewire error on object {id}: {message} ({res})");
+                if id == PW_ID_CORE && res == -Errno::PIPE.raw_os_error() {
+                    disconnected.set(true);
+                }
+            }
+        })
+        .register()
 }
 
 fn add_global_listener(

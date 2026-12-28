@@ -3,7 +3,9 @@ use anyhow::Result;
 use pipewire_mon::Event;
 use pollsendd::Service;
 use rustix::event::{PollFd, PollFlags};
-use std::os::fd::AsRawFd;
+use std::{os::fd::AsRawFd, time::Duration};
+
+const RECONNECT_INTERVAL: Duration = Duration::from_secs(1);
 
 pub struct PwModService {
     pw: Pipewire,
@@ -19,6 +21,17 @@ impl PwModService {
             volume: Attribute::empty(),
             muted: Attribute::empty(),
         })
+    }
+
+    fn reconnect(&mut self) {
+        self.pw = loop {
+            std::thread::sleep(RECONNECT_INTERVAL);
+            match Pipewire::connect() {
+                Ok(pw) => break pw,
+                Err(err) => log::debug!("failed to reconnect to pipewire: {err:?}"),
+            }
+        };
+        log::info!("reconnected to pipewire");
     }
 }
 
@@ -38,7 +51,14 @@ impl Service<1> for PwModService {
         _fd: i32,
         mut broadcast: impl FnMut(&[u8]),
     ) -> Result<(), Self::Error> {
-        let events = self.pw.drain()?;
+        let events = match self.pw.drain() {
+            Ok(events) => events,
+            Err(err) => {
+                log::error!("{err:?}, reconnecting...");
+                self.reconnect();
+                return Ok(());
+            }
+        };
         let mut volume_changed = false;
         let mut muted_changed = false;
         for event in events {

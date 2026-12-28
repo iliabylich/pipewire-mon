@@ -121,6 +121,11 @@ impl Store {
         Self(Rc::new(RefCell::new(InnerStore::new())))
     }
 
+    pub(crate) fn clear(&self) {
+        let mut inner = self.0.replace(InnerStore::new());
+        inner.listeners.clear();
+    }
+
     pub(crate) fn add_metadata(&self, id: u32, metadata: Metadata) {
         self.0.borrow_mut().add_metadata(id, metadata);
     }
