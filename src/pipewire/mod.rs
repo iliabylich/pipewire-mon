@@ -47,13 +47,13 @@ enum Message {
 
 pub(crate) struct Pipewire {
     fd: BorrowedFd<'static>,
-    mainloop: MainLoopRc,
-    _context: ContextRc,
-    _core_listener: CoreListener,
-    _core: CoreRc,
-    registry: RegistryRc,
     _global_listener: RegistryListener,
+    _core_listener: CoreListener,
     store: Store,
+    registry: RegistryRc,
+    _core: CoreRc,
+    _context: ContextRc,
+    mainloop: MainLoopRc,
     tx: Sender<Message>,
     rx: Receiver<Message>,
 }
@@ -69,27 +69,26 @@ impl Pipewire {
         let core = context.connect_rc(None)?;
         let registry = core.get_registry_rc()?;
 
-        let store = Store::new();
         let (tx, rx) = channel();
 
         Ok(Self {
             fd,
-            mainloop,
-            _context: context,
-            _core_listener: add_core_listener(&core, &tx),
-            _core: core,
             _global_listener: add_global_listener(&registry, &tx),
+            _core_listener: add_core_listener(&core, &tx),
+            store: Store::default(),
             registry,
-            store,
+            _core: core,
+            _context: context,
+            mainloop,
             tx,
             rx,
         })
     }
 
-    pub(crate) fn drain(&self) -> Result<Vec<Event>> {
+    pub(crate) fn drain(&mut self) -> Result<Vec<Event>> {
         while self.mainloop.loop_().iterate(Timeout::None) > 0 {}
 
-        for message in self.rx.try_iter() {
+        while let Ok(message) = self.rx.try_recv() {
             match message {
                 Message::ObjectAdded(object) => try_or_log!(
                     self.on_object_added(&object),
@@ -117,7 +116,7 @@ impl Pipewire {
         Ok(self.default_sink_events())
     }
 
-    fn on_object_added(&self, object: &GlobalObject<PropertiesBox>) -> Result<()> {
+    fn on_object_added(&mut self, object: &GlobalObject<PropertiesBox>) -> Result<()> {
         let Some(props) = &object.props else {
             return Ok(());
         };
@@ -153,7 +152,7 @@ impl Pipewire {
         Ok(())
     }
 
-    fn on_default_sink_changed(&self, value: &str) -> Result<()> {
+    fn on_default_sink_changed(&mut self, value: &str) -> Result<()> {
         let name = jzon::parse(value)?
             .get("name")
             .context("no name")?
@@ -166,7 +165,7 @@ impl Pipewire {
         Ok(())
     }
 
-    fn on_route_changed(&self, device_id: u32, route: &Route) {
+    fn on_route_changed(&mut self, device_id: u32, route: &Route) {
         let key = RouteKey {
             device_id,
             route_device: route.device,
@@ -179,12 +178,6 @@ impl Pipewire {
         let volume = props.volume.map(Event::Volume);
         let muted = props.muted.map(Event::Mute);
         volume.into_iter().chain(muted).collect()
-    }
-}
-
-impl Drop for Pipewire {
-    fn drop(&mut self) {
-        self.store.clear();
     }
 }
 
