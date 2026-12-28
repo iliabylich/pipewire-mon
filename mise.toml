@@ -14,7 +14,7 @@ cargo.binstall_only = true
 shell = "bash -euo pipefail -c"
 
 [tasks.connect]
-usage = 'arg "[path]" default="pw-mod-dev.sock"'
+usage = 'arg "[path]" default="pw-mon-dev.sock"'
 run = 'cargo run --example cli -- {{usage.path}}'
 
 [tasks.build]

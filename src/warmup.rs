@@ -12,7 +12,7 @@ pub(crate) fn play_silence() {
     let output = match Command::new("/usr/bin/pw-play").arg(SILENCE_WAV).output() {
         Ok(output) => output,
         Err(err) => {
-            log::error!("faile to warmup pipewie: {err:?}");
+            log::error!("failed to warmup pipewire: {err:?}");
             std::process::exit(1);
         }
     };

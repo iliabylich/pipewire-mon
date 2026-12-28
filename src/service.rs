@@ -7,13 +7,13 @@ use std::{os::fd::AsRawFd, time::Duration};
 
 const RECONNECT_INTERVAL: Duration = Duration::from_secs(1);
 
-pub struct PwModService {
+pub struct PwMonService {
     pw: Pipewire,
     volume: Attribute<u8>,
     muted: Attribute<bool>,
 }
 
-impl PwModService {
+impl PwMonService {
     pub(crate) fn new() -> Result<Self> {
         let pw = Pipewire::connect()?;
         Ok(Self {
@@ -35,7 +35,7 @@ impl PwModService {
     }
 }
 
-impl Service<1> for PwModService {
+impl Service<1> for PwMonService {
     type Error = PwMonServiceError;
 
     fn pollfds(&mut self) -> Result<impl Iterator<Item = rustix::event::PollFd<'_>>, Self::Error> {

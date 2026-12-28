@@ -10,10 +10,10 @@ pub enum RunMode {
 }
 
 const USAGE: &str = "
-Usage: pw-mon [--systemd|--dev]
+Usage: pipewire-mon [--systemd|--dev]
 
 --systemd: runs daemon under systemd and expects it to pass a socket via sd_listen_fds()
-    --dev: starts listening on ./pw-mod-dev.sock (in the current directory)
+    --dev: starts listening on ./pw-mon-dev.sock (in the current directory)
 ";
 fn print_usage_and_exit() -> ! {
     eprintln!("{USAGE}");

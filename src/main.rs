@@ -7,7 +7,7 @@ mod service;
 mod warmup;
 
 use args::{Args, RunMode};
-use service::PwModService;
+use service::PwMonService;
 
 fn main() -> Result<()> {
     env_logger::Builder::from_default_env()
@@ -20,10 +20,10 @@ fn main() -> Result<()> {
 
     std::thread::spawn(warmup::play_silence);
 
-    let service = PwModService::new()?;
+    let service = PwMonService::new()?;
     let mut rt = match args.mode {
         RunMode::Systemd => Runtime::new_with_systemd_socket(service),
-        RunMode::Dev => Runtime::new_with_socket_path("pw-mod-dev.sock", service),
+        RunMode::Dev => Runtime::new_with_socket_path("pw-mon-dev.sock", service),
     }?;
 
     loop {
