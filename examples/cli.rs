@@ -1,9 +1,12 @@
 use anyhow::{Context as _, Result};
 use pipewire_mon::Event;
-use rustix::net::{AddressFamily, SocketAddrUnix, SocketType};
+use std::{
+    io::{ErrorKind, Read as _},
+    os::unix::net::UnixStream,
+};
 
 const USAGE: &str = "
-Usage: cli /path/to/socket [--query-at-start]
+Usage: cli /path/to/socket
 ";
 fn print_usage_and_exit() -> ! {
     eprintln!("{USAGE}");
@@ -16,23 +19,22 @@ fn main() -> Result<()> {
         eprintln!("no path given");
         print_usage_and_exit()
     });
-    let query_at_start = args.next().is_some_and(|arg| arg == "--query-at-start");
-
-    let fd = rustix::net::socket(AddressFamily::UNIX, SocketType::STREAM, None)
-        .context("socket() failed")?;
-
-    let addr = SocketAddrUnix::new(path).context("can't build UNIX socket address")?;
-    rustix::net::connect(&fd, &addr).context("connect() failed")?;
-
-    if query_at_start {
-        rustix::io::write(&fd, b"1").context("write() failed")?;
+    if let Some(arg) = args.next() {
+        eprintln!("Unknown argument {arg:?}");
+        print_usage_and_exit();
     }
+
+    let mut stream = UnixStream::connect(path).context("connect() failed")?;
 
     loop {
         let mut buf = [0; Event::SERIALIZED_LENGTH];
-        let len = rustix::io::read(&fd, &mut buf)?;
-        assert!(len == buf.len());
-        let event = Event::deserialize(buf);
-        println!("{event:?}");
+        match stream.read_exact(&mut buf) {
+            Ok(()) => println!("{:?}", Event::deserialize(buf)),
+            Err(err) if err.kind() == ErrorKind::UnexpectedEof => {
+                eprintln!("server closed the connection");
+                return Ok(());
+            }
+            Err(err) => return Err(err).context("read() failed"),
+        }
     }
 }
